@@ -1,0 +1,130 @@
+/*
+ * Proje Adı: GiBBot - Otonom Akıllı Saksı ve Mikro-İklimlendirme Asistanı
+ * Geliştiriciler: Buket & Gizem
+ * Kullanılan Donanımlar: Arduino Uno, DS3231 RTC, Toprak Nem Sensörü, 16x2 I2C LCD, 5V Röle, DC Fan, Buzzer, Push Buton
+ * Özellikler: 
+ * - Non-blocking (millis tabanlı) okuma
+ * - Hardware Interrupt (Donanımsal Kesme) ile alarm susturma
+ * - DS3231 dahili sıcaklık sensörü ile pin ve donanım optimizasyonu
+ */
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <RTClib.h>
+
+// --- PİN TANIMLAMALARI ---
+#define NEM_PIN A0        // Toprak nem sensörü analog pini
+#define BUZZER_PIN 9      // Uyarı sesi için PWM pini
+#define ROLE_PIN 4        // Fanı tetikleyecek röle pini
+#define BUTON_PIN 3       // Arduino Uno INT1 (Interrupt 1) pini
+
+// --- BİYOLOJİK EŞİK DEĞERLERİ ---
+#define NEM_ESIGI 450     // Kuru toprak uyarı eşiği (Değer yükseldikçe toprak kurur)
+#define SICAKLIK_ESIGI 28.0 // Yıldız Çiçeği (Dahlia) termal stres eşiği (°C)
+
+// --- MODÜL TANIMLAMALARI ---
+LiquidCrystal_I2C lcd(0x27, 16, 2); // LCD I2C adresi (genellikle 0x27 veya 0x3F)
+RTC_DS3231 rtc;                     // Gerçek Zamanlı Saat modülü
+
+// --- ZAMANLAMA (MILLIS) DEĞİŞKENLERİ ---
+unsigned long oncekiZaman = 0;
+const long beklemeSuresi = 2000;    // Sensör okuma ve ekran güncelleme aralığı (2 saniye)
+
+// --- SİSTEM DEĞİŞKENLERİ ---
+int nemDegeri = 0;
+float sicaklikDegeri = 0.0;
+volatile bool susturuldu = false;   // Interrupt içinde değişeceği için "volatile" tanımlanmalıdır
+
+void setup() {
+  Serial.begin(9600);
+
+  // Pin modlarının ayarlanması
+  pinMode(NEM_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(ROLE_PIN, OUTPUT);
+  pinMode(BUTON_PIN, INPUT_PULLUP); // Buton için dahili direnci aktif ediyoruz
+
+  // Röleyi başlangıçta kapalı konumda başlat (LOW tetiklemeli röleler için HIGH kapalıdır)
+  digitalWrite(ROLE_PIN, HIGH);
+
+  // DONANIMSAL KESME (INTERRUPT) KURULUMU
+  // Butona basıldığında (sinyal HIGH'dan LOW'a düştüğünde - FALLING) "sesiKes" fonksiyonu çalışır
+  attachInterrupt(digitalPinToInterrupt(BUTON_PIN), sesiKes, FALLING);
+
+  // LCD Kurulumu
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("GiBBot Basliyor!");
+  delay(2000); // Yalnızca açılışta 2 saniye bekleme
+  lcd.clear();
+
+  // RTC Kurulumu
+  if (!rtc.begin()) {
+    lcd.print("RTC Bulunamadi!");
+    while (1); // Modül bulunamazsa sistemi durdur
+  }
+  
+  // Eğer saat pili bitmişse veya ilk kurulumsa saati bilgisayarın derleme saatine ayarla
+  if (rtc.lostPower()) {
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+  }
+}
+
+void loop() {
+  unsigned long simdikiZaman = millis();
+
+  // Non-blocking (duraksamasız) okuma algoritması
+  if (simdikiZaman - oncekiZaman >= beklemeSuresi) {
+    oncekiZaman = simdikiZaman;
+
+    // 1. GİRDİ: Verilerin Okunması
+    nemDegeri = analogRead(NEM_PIN);
+    sicaklikDegeri = rtc.getTemperature(); // Sıcaklık verisi RTC'nin dahili çipinden çekilir
+    DateTime now = rtc.now();              // Anlık zaman verisi çekilir
+
+    // 2. İŞLEM: Otonom İklimlendirme Kararı (Fan Kontrolü)
+    if (sicaklikDegeri >= SICAKLIK_ESIGI) {
+      digitalWrite(ROLE_PIN, LOW); // Eşik aşıldı: Röle aktif, fan döner
+    } else {
+      digitalWrite(ROLE_PIN, HIGH); // Eşik altında: Röle pasif, fan durur
+    }
+
+    // 3. ÇIKTI: Kullanıcı Arayüzü (LCD) Güncellemesi
+    lcd.clear();
+    
+    // Üst Satır: Sıcaklık ve Saat
+    lcd.setCursor(0, 0);
+    lcd.print("Isi:");
+    lcd.print(sicaklikDegeri, 1);
+    lcd.print("C  ");
+    // Saati formatlı yazdırma (Örn: 14:05)
+    lcd.print(now.hour(), DEC);
+    lcd.print(":");
+    if (now.minute() < 10) lcd.print("0");
+    lcd.print(now.minute(), DEC);
+
+    // Alt Satır: Duygu Durumu ve İşitsel Uyarı (Nem Kontrolü)
+    lcd.setCursor(0, 1);
+    
+    if (nemDegeri > NEM_ESIGI) { // Toprak kuru ise
+      lcd.print("Beni Sula! :(");
+      
+      // Eğer kullanıcı butona basıp sistemi susturmadıysa alarm çal
+      if (!susturuldu) {
+        tone(BUZZER_PIN, 1000); // 1 kHz frekansında uyarı sesi
+      }
+    } else { // Toprak ıslak/nemli ise
+      lcd.print("Toprak Iyi! :)");
+      noTone(BUZZER_PIN); // Sesi kapat
+      susturuldu = false; // Bitki sulandığı için susturma durumunu (interrupt) sıfırla
+    }
+  }
+}
+
+// --- KESME (INTERRUPT) SERVİS RUTİNİ ---
+// Kod nerede olursa olsun, butona basıldığı an bu fonksiyon çalışır
+void sesiKes() {
+  susturuldu = true;  // Susturma bayrağını aktif et
+  noTone(BUZZER_PIN); // Alarmı derhal kes
+}
